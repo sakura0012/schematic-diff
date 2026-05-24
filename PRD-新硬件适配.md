@@ -34,81 +34,361 @@
 
 ## Implementation Decisions
 
-### 模块划分
+### 模块 1: BMS I2C 驱动 — 新建 `bms_i2c.c/h`
 
-本次适配涉及以下模块的新建或修改：
+**决策**：基于 DP10_CC_work `mod_bms_i2c.c/h` 移植，不复用 CBM8582 驱动。文件命名为 `bms_i2c_driver.c/h`，位于 `app/` 目录。
 
-#### 1. BMS I2C 驱动（新建）
+**理由**：CBM8582 (I2C 0x0B) 和 CBM8570 (I2C 0x55) 是完全不同的芯片。
 
-**决策**：基于 DP10_CC_work 的 `mod_bms_i2c.c/h` 移植到 CPW6430 平台，不复用旧 CBM8582 驱动。
+#### 1.1 数据模型：`BMS_Registers_t`
 
-**理由**：CBM8582 (I2C 0x0B) 和 CBM8570 (I2C 0x55) 是完全不同的芯片——寄存器映射、数据格式、二级指令机制均不兼容。
+CBM8570 轮询数据（使用中仅需 2 串电芯数据）：
 
-**接口**：
-- `BMS_I2C_Init()` — 初始化 I2C GPIO（需适配 CPW6430 引脚）
-- `BMS_Poll()` — 单次轮询一个寄存器（主循环定时调用）
-- `BMS_ReadAll()` — 全量读取（开机/唤醒时）
-- `BMS_ScanAll()` — 温/压/电量/电芯全扫描
-- `BMS_GetTemperature()` — 获取温度 (°C)
-- `BMS_GetVoltage()` — 获取总压 (mV)
-- `BMS_GetRSOC()` — 获取电量 (%)
-- `BMS_GetTempAbnormalRecord()` / `BMS_GetVADCAbnormalRecord()` — 异常记录查询
-- `BMS_WriteSecCmd()` / `BMS_ReadSecCmd()` — 二级指令（FET控制、校准、RTC等）
+```c
+typedef struct {
+    uint16_t Temperature;           // 0x06, 单位 0.1K
+    uint16_t Voltage;               // 0x08, 单位 mV
+    uint16_t RSOC;                  // 0x2C, 单位 %
+    uint16_t VCell1;                // 0x34, 单位 mV
+    uint16_t VCell2;                // 0x36, 单位 mV
+    uint16_t SOH;                   // 0x2E, 单位 %
+    uint8_t  TempAbnormalCount;     // 0xD9, max 256
+    uint8_t  VADCAbnormalCount;     // 0xDA, max 256
+    uint16_t CycleCount;            // 0x2A
+} BMS_Registers_t;
+```
 
-**关键参数**：
-- I2C 地址：7-bit = `0x55`
-- CRC8 多项式：x^8 + x^2 + x + 1 (0x07)，仅二级指令使用
-- 标准寄存器无 CRC，直接 SMBus Word Read/Write
-- Block H4 格式为 BMS 特有的大端序，需做字节序转换
-- I2C 物理通路：CPW6430 → CS32C010(U4) → RS2227(U5) → J1 → 保护板 CBM8570
+**对照旧驱动**：旧 `CBMX58X_Registers_t` 有 40+ 字段（含制造商名称、认证数据、配置寄存器），新驱动仅提取应用层实际使用的字段。
 
-#### 2. GPIO 引脚映射（修改）
+#### 1.2 读取表（驱动内部分发表）
 
-**决策**：重写 `bsp_config.h` 中的 GPIO 映射表，删除废弃引脚，新增复用引脚。
+```c
+typedef enum {
+    BMS_RD_WORD   = 0,  // 标准 2 字节, 无 CRC, 线序 LSB→MSB
+    BMS_RD_BLOCK  = 1,  // Block 读: 长度字节+数据, 无 CRC, H4 大端→LE 转换
+    BMS_RD_SEC_CMD = 2, // 二级指令: 通过 0x44, 带 CRC8
+} bms_read_type_e;
 
-**删除的引脚功能**：
-DIS_TX, DIS_RX, BMS-EN, PD-DIS, HP_EN, BAT-EN, NTC2, LED4, PSTOP, PASS_EN, TC2_CC2, TC1_VBUS, TC2_VBUS
+typedef struct {
+    uint16_t reg;         // 寄存器地址
+    uint8_t  read_len;    // 期望数据长度
+    uint8_t  offset;      // BMS_Registers_t 结构体内偏移
+    uint8_t  read_type;   // 读取类型
+} bms_read_t;
 
-**新增的引脚功能**：
-LED1~LED5 (新映射), TA_EN, TA_CUR_DET, DMDP_EN1, DMDP_EN2, UP_EN, TC3_CC1, TC3_CUR_DET, TC3_DM, TC3_DP, TC3_EN, TC3_VBUS_DET, INDET0, CA_DM, CA_DP, DM-C, DP-C
+// 6 项读取表 (按优先级排列)
+static const bms_read_t bms_read_table[] = {
+    {0x06, 2, offsetof(BMS_Registers_t, Temperature), BMS_RD_WORD},
+    {0x08, 2, offsetof(BMS_Registers_t, Voltage),     BMS_RD_WORD},
+    {0x2C, 2, offsetof(BMS_Registers_t, RSOC),        BMS_RD_WORD},
+    {0x34, 2, offsetof(BMS_Registers_t, VCell1),      BMS_RD_WORD},
+    {0x36, 2, offsetof(BMS_Registers_t, VCell2),      BMS_RD_WORD},
+    {0x2E, 2, offsetof(BMS_Registers_t, SOH),         BMS_RD_WORD},
+};
+```
 
-#### 3. 端口配置与管理（修改）
+#### 1.3 公共 API
 
-**决策**：
-- `app_config.h` 中 `CFG_PORT_MAX_NUM` 从 2 改为 3 或 4
-- 新增 TC3 端口状态机处理
-- TC2 从双 CC 改为单 CC
-- TA 端口增加 TA_EN 输出和 TA_CUR_DET 输入
-- 新增 Type-A 上行口 (CA) 处理
-- 新增 DMDP_EN1/DMDP_EN2 通路切换逻辑
+```c
+// 初始化和轮询
+void    BMS_I2C_Init(void);                        // GPIO 配置 + 数据结构清零
+void    BMS_Poll(void);                            // 单次轮询一个寄存器 (1ms 定时器调用)
+void    BMS_ReadAll(void);                         // 全量读取 (开机/唤醒)
+void    BMS_ScanAll(void);                         // 同步全扫描 (1s 调用)
 
-#### 4. 充电与电源管理（修改）
+// 基础读写
+uint8_t BMS_ReadReg(uint8_t reg, uint8_t *buf, uint8_t len);
+uint8_t BMS_WriteReg(uint8_t reg, uint8_t *buf, uint8_t len);
 
-**决策**：
-- 删除 SC8815 设备初始化及所有 I2C 操作
-- 删除外部充电相关 GPIO 控制：PSTOP, BAT_EN, BMS_EN, HP_EN, PD-DIS, PASS_EN
-- 适配 CPW6430 内部 DCDC 充电策略
-- `app_power.c` 中 `h_power[1].fd_dev_dcdc` 设备句柄改为内部实现
+// 二级指令 (带 CRC8)
+uint8_t BMS_WriteSecCmd(uint16_t cmd, uint8_t *buf, uint8_t len);
+uint8_t BMS_ReadSecCmd(uint16_t cmd, uint8_t *buf, uint8_t len);
 
-#### 5. 显示与 UI（修改）
+// 异常记录查询
+uint8_t BMS_GetTempAbnormalCount(void);
+uint8_t BMS_GetVADCAbnormalCount(void);
+uint8_t BMS_GetTempAbnormalRecord(uint8_t idx, uint32_t *ts, uint16_t *temp, uint16_t *status);
+uint8_t BMS_GetVADCAbnormalRecord(uint8_t idx, uint32_t *ts, uint16_t *c1, uint16_t *c2);
 
-**决策**：
-- 删除 LCD 显示逻辑（DIS_TX/DIS_RX 引脚已物理删除）
-- LED 控制从旧映射改为新 5 路 GPIO 直驱
-- 删除 CS32C010 SPI 接口相关代码（W25Q80 Flash 存储）
+// 便捷取值宏 (基于 bms_data 全局变量)
+#define BMS_GetTemperature()    ((int)(bms_data.Temperature / 10 - 273))  // → °C
+#define BMS_GetVoltage()        (bms_data.Voltage)                         // → mV
+#define BMS_GetRSOC()           (bms_data.RSOC)                            // → %
+#define BMS_GetVCell1()         (bms_data.VCell1)                          // → mV
+#define BMS_GetVCell2()         (bms_data.VCell2)                          // → mV
+#define BMS_GetSOH()            (bms_data.SOH)                             // → %
+```
 
-#### 6. ADC 与保护（修改）
+#### 1.4 I2C 底层参数
 
-**决策**：
-- VBUS 检测从模拟采样（TC1_VBUS, TC2_VBUS ADC 通道）改为数字检测（TCx_VBUS_DET GPIO 输入）
-- NTC 从双路 (NTC + NTC2) 改为单路 (RT1)
-- 过温/低压保护阈值按新电池规格校准
+| 参数 | 值 | 来源 |
+|------|-----|------|
+| I2C 地址 (7-bit) | `0x55` | DP10 `BMS_I2C_ADDR` |
+| SCL 引脚 | CPW6430 PTx.x (待定, 经 CS32C010 中转) | 需从 bsp_config.h 查询 |
+| SDA 引脚 | CPW6430 PTx.x (待定) | 同上 |
+| CRC8 多项式 | `x^8 + x^2 + x + 1` (0x07) | DP10 `bms_crc8` |
+| Block H4 字节序 | Wire: `[H_LSB][H_MSB][L_MSB][L_LSB]` → LE32 | DP10 `bms_block_to_le` |
+| 二级指令寄存器 | `0x44` (ManufacturerBlockAccess) | CBM8570 手册 |
 
-#### 7. CS32C010 子系统（修改）
+#### 1.5 轮询状态机
 
-**决策**：
-- CS32C010 功能大幅简化，仅保留：复位、SWD 编程接口、按键输入、BMS I2C 中转
-- 删除：LCD 控制、SPI Flash 通信、显示 UART、上拉配置
+```
+BMS_Poll() 每次调用读取一个寄存器:
+  [index=0] → 读 0x06 Temperature → index++
+  [index=1] → 读 0x08 Voltage     → index++
+  [index=2] → 读 0x2C RSOC        → index++
+  [index=3] → 读 0x34 VCell1      → index++
+  [index=4] → 读 0x36 VCell2      → index++
+  [index=5] → 读 0x2E SOH         → index=0 (循环)
+
+  对于 BMS_RD_SEC_CMD 类型:
+  [第1次] → 写指令到 0x44, 置 sec_pending=1, return
+  [第2次] → 从 0x44 读回数据, 验证 CRC, sec_pending=0, index++
+```
+
+#### 1.6 替换影响
+
+旧接口（`cbm8582_i2c_driver.h`）中的以下符号需重新映射：
+
+| 旧符号 | 新符号 | 说明 |
+|--------|--------|------|
+| `IIC_CBM8582_ADDR` (0x0B) | `BMS_I2C_ADDR` (0x55) | I2C 地址变更 |
+| `CBMX58X_Registers_t obj_cbm8582` | `BMS_Registers_t bms_data` | 全局数据变量 |
+| `app_bms_init()` | `BMS_I2C_Init()` | 初始化函数 |
+| `bms_read_data()` | `BMS_ScanAll()` | 全量读取 |
+| `task_bms_process()` | `BMS_Poll()` | 轮询改为单次调用 |
+| `bms_control_mos(a,b)` | `BMS_WriteSecCmd(BMS_SEC_FET_CONTROL, ...)` | MOS 控制改为二级指令 |
+| `bms_read_secondary_cmd(cmd,buf,len)` | `BMS_ReadSecCmd(cmd,buf,len)` | 二级指令接口 |
+
+---
+
+### 模块 2: I2C 总线拆分
+
+**决策**：`bsp_iic.c/h` 中 I2C 从单路拆为双路。
+
+**物理映射**：
+```
+CPW I2C (外部设备):
+  主板端口 CPW_SCL → CPW6430 Pin8  (原 SCL)
+  主板端口 CPW_SDA → CPW6430 Pin7  (原 SDA)
+  对应宏: IO_IIC0_SCL0, IO_IIC0_SDA0
+
+BMS I2C (电池电量计):
+  主板端口 BMS_SCL → CS32C010(U4, Pin17) → RS2227(U5) → J1-2 → 保护板 SCL
+  主板端口 BMS_SDA → CS32C010(U4, Pin16) → RS2227(U5) → J1-1 → 保护板 SDA
+  对应宏: IO_IIC1_SCL0, IO_IIC1_SDA0
+```
+
+**软件适配**：
+- `bsp_config.h` 或 `app_config.h` 新增 `CFG_I2C_BUS_NUM 2`
+- `bsp_iic.c` 中增加 `bsp_iic1_*` 系列函数（或复用现有接口增加 bus_id 参数）
+- `app_power.c` 中 `#include "devices/dev_dcdc_SC8815.h"` 删除
+
+**注意**：BMS I2C 不直接连 CPW6430，而是经过 CS32C010 中转。CPW6430 的 I2C 控制器需配置为与 CS32C010 通信，CS32C010 内部固件负责透传至保护板。如果 CS32C010 是全新固件（旧项目功能大幅简化），需确认其 I2C 透传功能是否已实现。
+
+---
+
+### 模块 3: GPIO 引脚映射 — 修改 `bsp_config.h`
+
+**决策**：基于 CPW6430 新主板原理图的顶层端口全部重新分配。
+
+#### 3.1 CPW6430 引脚变化清单
+
+**不变引脚 (36 个)** — 无需修改：
+```
+Pin 0(GND), 3(NRST), 7(SDA→CPW_SDA), 8(SCL→CPW_SCL),
+9(TC1_CC1), 10(TC1_CC2), 11(TC1_DP), 12(TC1_DM),
+13(TC2_CC1), 15(TC2_DP), 16(TC2_DM),
+19(TA_DP), 20(TA_DM), 22(MCU_VCC), 23(USB_DP), 24(USB_DM),
+25(TC1_VBUS_DET), 26(TC2_VBUS_DET), 27(SWD_DAT), 28(SWD_CLK),
+30(TC1_CUR_DET_P), 31(TC1_CUR_DET_N), 32(TC2_CUR_DET),
+40(GND), 44(PACK+), 45(CSNL), 46(CSPL), 47(PACK+),
+48(BST2), 49(HG2), 50(SW2), 51(LG2), 52(VCC1), 53(VDRV),
+54(GND), 55(LG1), 56(SW1), 57(HG1), 58(BST1),
+59(VBUS), 60(CSNBUS), 61(CSPBUS), 62(PGATE0), 65(INDET0), 67(GND)
+```
+
+**删除的功能引脚 (11 个)** — 设为 NC 或删除：
+```
+Pin 5:  DIS_TX   → NC (原: 显示屏 UART TX)
+Pin 6:  DIS_RX   → NC (原: 显示屏 UART RX)
+Pin 14: TC2_CC2  → NC (原: TC2 第二 CC)
+Pin 17: BMS-EN   → NC (原: BMS 使能)
+Pin 18: PD-DIS   → NC (原: PD 放电控制)
+Pin 29: HP_EN    → NC (原: 主机使能)
+Pin 33: BAT-EN   → NC (原: 电池使能)
+Pin 34: NTC2     → NC (原: 第2路温度)
+Pin 35: LED4     → NC (原: LED4)
+Pin 36: PSTOP    → NC (原: DCDC 停止)
+Pin 64: PASS_EN  → NC (原: 直通使能)
+```
+
+**新增/改变的引脚 (2 个)**：
+```
+Pin 66: TC1_VBUS → D7_3 (二极管)  — 从模拟功率采样改为数字检测
+Pin Xx: (待从原理图提取)           — LED1-5 新映射, TA_EN, TA_CUR_DET,
+                                     DMDP_EN1/2, UP_EN, TC3 系列
+```
+
+#### 3.2 软件适配规则
+
+旧 `bsp_config.h` 当前只包含平台选择和少量宏，实际的 GPIO 引脚映射在 SDK 的其他位置（可能是 `bsp_gpio.h` 或 SDK 自动生成）。适配时：
+
+1. 找到实际 GPIO 分配表（搜索 `PIN_` 或 `GPIO_PIN` 宏定义的位置）
+2. 从新原理图提取 CPW6430 U2 所有引脚的 `PinSignal_xx` → `顶层端口` 映射
+3. 生成新的引脚分配表
+
+#### 3.3 从原理图提取引脚映射的命令
+
+```bash
+# 提取新项目 CPW6430(U2) 引脚→网络 映射
+grep "PrimaryId=U2-" 彩豆-2W-USB-主板-V1.0\(1\).V | \
+  grep "ObjectKind=Pin" | \
+  grep -oP '\.X_\d+\(\K[^)]+'
+
+# 查找每个网络的最终顶层端口
+grep "ObjectKind=Port" 彩豆-2W-USB-主板-V1.0\(1\).V | \
+  grep -oP 'PrimaryId=\K[^|]+'
+```
+
+---
+
+### 模块 4: 端口配置 — 修改 `app_config.h` + `app_port.c/h`
+
+#### 4.1 `app_config.h` 变更
+
+```c
+// CPW6430 部分 — 从 2 路改为 4 路 (3C + 1A 下行)
+#if defined (CPW6430)
+    #define CFG_PORT_MAX_NUM            (4)    // 原值: 2
+
+    #define CFG_PORT_ENABLE_PORT_0      (1)    // TC1  — 不变
+    #define CFG_PORT_ENABLE_PORT_1      (1)    // TC2  — 不变
+    #define CFG_PORT_ENABLE_PORT_2      (1)    // TC3  — 原值: 0, 新启用
+    #define CFG_PORT_ENABLE_PORT_3      (1)    // TA   — 原值: 0, 新启用 (Type-A 下行)
+
+    #define CFG_UI_ENABLE_DISP          (0)    // 不变: 无显示屏
+#endif
+```
+
+**新增配置宏**（在 `app_config.h` CPW6430 段追加）：
+```c
+#define CFG_PORT_TC2_SINGLE_CC          (1)    // TC2 单 CC (Pin14 TC2_CC2 已删除)
+#define CFG_PORT_TA_ENABLE              (1)    // Type-A 下行使能
+#define CFG_PORT_CA_ENABLE              (1)    // Type-A 上行口 (CA) 使能
+#define CFG_PORT_DMDP_SWITCH_ENABLE     (1)    // DM/DP 通路切换使能
+```
+
+#### 4.2 `app_port.c` — 端口状态机变更
+
+**新增端口类型**（`port_type_t` 枚举）：
+```c
+PORT_TYPE_CA    = 0x04,  // Type-A 上行口 (新)
+```
+
+**`task_port_process()` 变更点**：
+
+| 端口 | 变更内容 |
+|------|---------|
+| TC1 (Port 0) | 不变 |
+| TC2 (Port 1) | 删除 `TC2_CC2` 检测逻辑，只保留 `TC2_CC1` |
+| TC3 (Port 2) | **全新增**：CC 检测、VBUS_DET 检测、CUR_DET 检测 |
+| TA  (Port 3) | 旧逻辑保留 + **新增** `TA_EN` 输出 + `TA_CUR_DET` 输入 |
+| CA  (新增)  | **全新增**：`UP_EN` 输出、`CA_DM/CA_DP` 数据通路 |
+
+**新增 DM/DP 通路控制**：
+```
+DMDP_EN1 → 控制 TC1/TC2 的 DM/DP 通路
+DMDP_EN2 → 控制 TC3/TA 的 DM/DP 通路
+当端口插入时，对应 EN 置高使能通路
+```
+
+#### 4.3 `port_id_t` 扩展约定
+
+```c
+// 端口号保持不变, 扩展至 5 个
+PORT_USB_PORT_0 = TC1  (USB-C #1)
+PORT_USB_PORT_1 = TC2  (USB-C #2)
+PORT_USB_PORT_2 = TC3  (USB-C #3) — 新增
+PORT_USB_PORT_3 = TA   (Type-A 下行)
+PORT_USB_PORT_4 = CA   (Type-A 上行) — 新增, 如果 CFG_PORT_MAX_NUM=5
+```
+
+---
+
+### 模块 5: 电源管理 — 修改 `app_power.c/h`
+
+#### 5.1 删除项
+
+```c
+// 删除 include
+#include "cbm8582_i2c_driver.h"         // → 改为 #include "bms_i2c_driver.h"
+#include "devices/dev_dcdc_SC8815.h"     // → 删除
+
+// 删除全局标志
+bool batt_calibration_flag;             // → 保留，但校准逻辑改用 BMS_ReadSecCmd(BMS_SEC_CALIBRATION_MODE)
+
+// app_power_t 结构体中删除的字段:
+//   fd_dev_dcdc — 如果不再使用外部充电IC，此字段可删除
+//   cmb_init    — 如果不再使用 CBM8582 库仑计初始化流程
+
+// 删除的函数/函数体:
+//   bypass_enable() 中 PASS_EN GPIO 操作
+//   所有 bms_read_secondary_cmd() 调用 → 改为 BMS_ReadSecCmd()
+//   所有 bms_control_mos() 调用 → 改为 BMS_WriteSecCmd(BMS_SEC_FET_CONTROL, ...)
+//   所有 dev_dcdc_SC8815 的 fd 操作
+//   PSTOP, BAT_EN, BMS_EN, HP_EN, PD-DIS GPIO 操作
+```
+
+#### 5.2 新增/修改项
+
+| 接口 | 旧实现 | 新实现 |
+|------|--------|--------|
+| 充电初始化 | `dev_dcdc_SC8815_init(fd)` | CPW6430 内部 DCDC 初始化 (通过 `devices/dev_power_cpw.h`) |
+| 充电电压/电流设置 | SC8815 I2C 写寄存器 | CPW6430 内部寄存器写 |
+| 电池电压读取 | CBM8582 `obj_cbm8582.Voltage` | `BMS_GetVoltage()` |
+| 电池电流读取 | CBM8582 `obj_cbm8582.Current` | (无对应, 如需电流需通过 0x0C 寄存器读取) |
+| 电池电量读取 | CBM8582 `obj_cbm8582.RelativeStateOfCharge` | `BMS_GetRSOC()` |
+| 库仑计初始化 | `drv_coulomb_init()` → CBM8582 init | → BMS I2C Init + Gauging 使能 |
+| 温度保护阈值 | NTC + NTC2 双路 ADC | NTC(RT1) 单路 ADC |
+
+#### 5.3 `app_power.h` 接口保持不变的 API
+
+以下对外接口签名不变，仅内部实现变化：
+```c
+errno_t  app_power_open(port_id_t id);        // 不变
+void     app_power_close(void);               // 不变
+void     task_power_process(void);            // 内部删除 SC8815/BMS GPIO 操作
+uint32_t app_power_get_vbat(port_id_t id);    // 内部改为 BMS_GetVoltage()
+uint32_t app_power_get_ibat(port_id_t id);    // 内部可能无此数据源
+app_batt_level_t app_power_get_batt_level(void); // 内部改为 BMS_GetRSOC()
+```
+
+---
+
+### 模块 6: UI/显示/LED — 修改 `app_ui.c/h` + `bsp_led_key.c`
+
+**决策**：删除所有 LCD 显示代码，LED 改为 5 路直驱。
+
+| 操作 | 详细 |
+|------|------|
+| 删除 LCD 相关 | `app_ui.c` 中 `DIS_TX/DIS_RX` UART 发送、LCD 初始化、显示刷新逻辑 |
+| 删除 SPI Flash | `app_data_deal.c` 中 W25Q80 读写，以及 CS32C010 SPI 接口相关代码 |
+| LED 重映射 | 旧 LED1~LED4 (Pin35 + 混合控制) → 新 LED1~LED5 (全部 CPW6430 GPIO 直驱) |
+| 按键保留 | KEY 仍接 CS32C010(U4, Pin12)，处理逻辑不变 |
+
+---
+
+### 模块 7: ADC/保护 — 修改 `app_protect.c` + `bsp_adc.c`
+
+| 操作 | 详细 |
+|------|------|
+| VBUS 检测 | 删除 `TC1_VBUS`, `TC2_VBUS` ADC 通道（Pin66 改为二极管，不再用 ADC 采样）|
+| VBUS_DET | 改为 GPIO 数字输入，读 `TC1_VBUS_DET`/`TC2_VBUS_DET`/`TC3_VBUS_DET` 引脚电平 |
+| NTC | `bsp_adc.c` 中删除 NTC2 通道，仅保留 NTC(RT1) 单通道 |
+| 保护阈值 | `app_protect.c` 中过温/低压/过压阈值保持，但仅适用单 NTC |
+
+---
 
 ### 架构决策
 
@@ -116,7 +396,7 @@ LED1~LED5 (新映射), TA_EN, TA_CUR_DET, DMDP_EN1, DMDP_EN2, UP_EN, TC3_CC1, TC
 
 **BMS 通信链路**：CPW6430 不直接与 CBM8570 通信，而是经过 CS32C010(U4) 中转，再经过 RS2227(U5) 隔离，最后通过 J1 连接器到达保护板。初始化时需确保 CS32C010 的 I2C 转发功能已配置。
 
-**CBM8570 驱动不可复用 CBM8582 代码**：两个芯片虽然同厂商，但寄存器地址、数据格式、协议层（CRC8）完全不同。必须参考 DP10_CC_work 项目的完整实现移植。
+**CBM8570 驱动不可复用 CBM8582 代码**：两个芯片虽然同厂商，但 I2C 地址（0x55 vs 0x0B）、寄存器地址、数据格式、协议层（CRC8）完全不同。必须参考 DP10_CC_work 项目的完整实现移植。
 
 ## Testing Decisions
 
