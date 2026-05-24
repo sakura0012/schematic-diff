@@ -1,0 +1,34 @@
+# 编译产物
+*.o
+*.obj
+*.hex
+*.bin
+*.elf
+*.lib
+*.d
+*.crf
+*.dep
+
+# 工程临时文件
+*.uvoptx
+*.uvguix.*
+*.scvd
+*.tgz
+JLinkLog.txt
+*.iex
+
+# IDE / 编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 输出/日志
+*.log
+Release/
+Debug/
